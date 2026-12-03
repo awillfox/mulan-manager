@@ -31,6 +31,11 @@ export function ensureChart(): typeof Chart {
 		);
 		registered = true;
 	}
+	// Canvas animation isn't reached by the CSS reduced-motion rule; honour
+	// the OS setting here. Checked per call so a changed preference applies
+	// to the next chart created.
+	if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches)
+		Chart.defaults.animation = false;
 	return Chart;
 }
 

@@ -1,16 +1,25 @@
 <script lang="ts">
 	import NavBar from '$lib/components/ios/NavBar.svelte';
+	import SegmentedLinks from '$lib/components/ios/SegmentedLinks.svelte';
+	import OwnerOnlyBanner from '$lib/components/ios/OwnerOnlyBanner.svelte';
 	import Card from '$lib/components/ios/Card.svelte';
 	import ListRow from '$lib/components/ios/ListRow.svelte';
 	import Button from '$lib/components/ios/Button.svelte';
+	import IconButton from '$lib/components/ios/IconButton.svelte';
+	import Icon from '$lib/components/ios/Icon.svelte';
 	import TextField from '$lib/components/ios/TextField.svelte';
+	import SelectField from '$lib/components/ios/SelectField.svelte';
 	import Toggle from '$lib/components/ios/Toggle.svelte';
 	import BottomSheet from '$lib/components/ios/BottomSheet.svelte';
 	import Picker from '$lib/components/ios/Picker.svelte';
-	import Spinner from '$lib/components/ios/Spinner.svelte';
+	import Skeleton from '$lib/components/ios/Skeleton.svelte';
 	import EmptyState from '$lib/components/ios/EmptyState.svelte';
 	import CategoriesSheet from '$lib/components/CategoriesSheet.svelte';
-	import { showToast } from '$lib/components/ios/toast.svelte';
+	import { showToast, errorMessage } from '$lib/components/ios/toast.svelte';
+	import { ask } from '$lib/components/ios/confirm.svelte';
+	import { staggerIn, pressable } from '$lib/motion';
+	import { isOwner } from '$lib/role.svelte';
+	import { CATALOG } from '$lib/nav';
 	import { listCategories, type Category } from '$lib/api/categories';
 	import { listOptionGroups, type OptionGroup } from '$lib/api/optionGroups';
 	import {
@@ -34,9 +43,13 @@
 	// — the "menu" kind slides from GET /api/display/playlist, same source
 	// the Images page uses for its own "which items have a photo" list.
 	let menuSlides = $state<Slide[]>([]);
-	let loading = $state(true);
+	let loaded = $state(false); // skeleton only before the first load; refetches keep rows
+	let errored = $state(false);
 	let catSheet = $state(false);
 	let pickerOpen = $state(false);
+	let toggling = $state<number | null>(null);
+
+	const owner = $derived(isOwner());
 
 	// editor state
 	let sheetOpen = $state(false);
@@ -50,6 +63,12 @@
 	let baseRows = $state<{ name: string; price: string }[]>([]);
 	let groupEntries = $state<GroupEntry[]>([]);
 	let saving = $state(false);
+	let nameError = $state('');
+	let nameInput = $state<HTMLInputElement | null>(null);
+	let snapshot = '';
+	const form = () =>
+		JSON.stringify([fName, fVfd, fPrice, fCat, fActive, fFav, baseRows, groupEntries]);
+	const dirty = $derived(sheetOpen && owner && form() !== snapshot);
 
 	// Display photo (customer-facing menu slide). `fImageId` is the
 	// authoritative "has a photo" fact, straight off the menu row.
@@ -75,19 +94,26 @@
 	};
 	const catName = (id: number | null) => cats.find((c) => c.id === id)?.name ?? 'Uncategorized';
 	const hasBase = $derived(baseRows.some((r) => r.name.trim()));
+	const catOptions = $derived([
+		{ label: 'Uncategorized', value: null as number | null },
+		...cats.map((c) => ({ label: c.name, value: c.id as number | null }))
+	]);
 
+	// Items grouped by category, in the order the backend returns them.
 	const sections = $derived.by(() => {
-		const by = new Map<number | null, Menu[]>();
+		const out: { cid: number | null; name: string; items: Menu[] }[] = [];
 		for (const m of menus) {
-			const k = m.category_id;
-			if (!by.has(k)) by.set(k, []);
-			by.get(k)!.push(m);
+			let s = out.find((x) => x.cid === m.category_id);
+			if (!s) {
+				s = { cid: m.category_id, name: catName(m.category_id), items: [] };
+				out.push(s);
+			}
+			s.items.push(m);
 		}
-		return [...by.entries()].map(([cid, items]) => ({ cid, name: catName(cid), items }));
+		return out;
 	});
 
 	async function refresh() {
-		loading = true;
 		try {
 			[menus, cats, presets, menuSlides] = await Promise.all([
 				listMenus(),
@@ -101,10 +127,12 @@
 					.then((slides) => slides.filter((s) => s.kind === 'menu'))
 					.catch(() => [])
 			]);
+			errored = false;
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			if (!loaded) errored = true;
+			showToast(errorMessage(e), 'error');
 		} finally {
-			loading = false;
+			loaded = true;
 		}
 	}
 
@@ -129,55 +157,48 @@
 		return match ? { url: proxiedImageUrl(match.url) } : null;
 	}
 
-	function openCreate() {
-		editingId = null;
-		fName = '';
-		fVfd = '';
-		fPrice = '';
-		fCat = null;
-		fActive = true;
-		fFav = false;
-		baseRows = [];
-		groupEntries = [];
-		fImageId = null;
-		fPhotoPreview = null;
-		sheetOpen = true;
-	}
-	function openEdit(m: Menu) {
-		editingId = m.id;
-		fName = m.name ?? '';
-		fVfd = m.vfd_name ?? '';
-		fPrice = String(m.price ?? '');
-		fCat = m.category_id ?? null;
-		fActive = m.active ?? true;
-		fFav = m.favourite ?? false;
-		fImageId = m.image_id ?? null;
-		fPhotoPreview = fImageId != null ? findPhotoPreview(m.name) : null;
-		baseRows = m.base_options.map((b) => ({ name: b.name, price: String(b.price) }));
-		groupEntries = m.option_groups.map((g): GroupEntry => {
-			const options: OptionRow[] = g.options.map((o) => ({
-				name: o.name,
-				delta: String(o.price_delta)
-			}));
-			return g.isolated
-				? { kind: 'isolated', name: g.name, selection_mode: g.selection_mode, options }
-				: {
-						kind: 'shared',
-						sourceId: g.id,
-						name: g.name,
-						selection_mode: g.selection_mode,
-						options
-					};
-		});
+	function open(m: Menu | null) {
+		editingId = m?.id ?? null;
+		fName = m?.name ?? '';
+		fVfd = m?.vfd_name ?? '';
+		fPrice = m ? String(m.price ?? '') : '';
+		fCat = m?.category_id ?? null;
+		fActive = m?.active ?? true;
+		fFav = m?.favourite ?? false;
+		fImageId = m?.image_id ?? null;
+		fPhotoPreview = fImageId != null && m ? findPhotoPreview(m.name) : null;
+		baseRows = m ? m.base_options.map((b) => ({ name: b.name, price: String(b.price) })) : [];
+		groupEntries = m
+			? m.option_groups.map((g): GroupEntry => {
+					const options: OptionRow[] = g.options.map((o) => ({
+						name: o.name,
+						delta: String(o.price_delta)
+					}));
+					return g.isolated
+						? { kind: 'isolated', name: g.name, selection_mode: g.selection_mode, options }
+						: {
+								kind: 'shared',
+								sourceId: g.id,
+								name: g.name,
+								selection_mode: g.selection_mode,
+								options
+							};
+				})
+			: [];
+		nameError = '';
+		snapshot = form(); // the form is filled synchronously above, so this is the clean state
 		sheetOpen = true;
 	}
 
 	async function toggle(m: Menu) {
+		toggling = m.id;
 		try {
 			await toggleMenu(m.id);
 			await refresh();
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			showToast(errorMessage(e), 'error');
+		} finally {
+			toggling = null;
 		}
 	}
 
@@ -203,7 +224,7 @@
 			await refresh();
 			showToast('Photo attached');
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			showToast(errorMessage(e), 'error');
 		} finally {
 			photoBusy = false;
 		}
@@ -218,7 +239,7 @@
 			await refresh();
 			showToast('Photo removed');
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			showToast(errorMessage(e), 'error');
 		} finally {
 			photoBusy = false;
 		}
@@ -287,9 +308,11 @@
 	);
 
 	async function save() {
-		if (!fName.trim()) return showToast('Name is required', 'error');
+		nameError = fName.trim() ? '' : 'Name is required';
+		if (nameError) return nameInput?.focus();
 		const price = parseFloat(fPrice) || 0;
 		saving = true;
+		let touched = false; // something was written: refresh the list even on a later failure
 		try {
 			let id = editingId;
 			const input = {
@@ -299,14 +322,16 @@
 				vfd_name: fVfd.trim().slice(0, 20),
 				favourite: fFav
 			};
+			let saved: Menu;
 			if (id == null) {
-				const m = await createMenu(input);
-				id = m.id;
+				saved = await createMenu(input);
+				id = saved.id;
 				// Promote to edit mode immediately: if a later step (base options /
 				// option groups) fails, a Save retry must PATCH this menu, not create
 				// a duplicate.
-				editingId = m.id;
-			} else await updateMenu(id, input);
+				editingId = saved.id;
+			} else saved = await updateMenu(id, input);
+			touched = true;
 
 			const base = baseRows
 				.filter((r) => r.name.trim())
@@ -314,98 +339,144 @@
 			try {
 				await setMenuBaseOptions(id, base);
 			} catch (e) {
-				throw new Error('Base options: ' + (e as Error).message);
+				throw new Error('Base options: ' + (e as Error).message, { cause: e });
 			}
 			try {
 				await setMenuGroups(id, serializeMenuGroups(groupEntries));
 			} catch (e) {
-				throw new Error('Option groups: ' + (e as Error).message);
+				throw new Error('Option groups: ' + (e as Error).message, { cause: e });
+			}
+			// The create/update body has no `active` field (backend menuRequest),
+			// so the editor's Active switch is applied through /toggle, which
+			// flips the flag and notifies the POS. New items start active
+			// (menus.active DEFAULT true), so a new item saved as Off toggles once.
+			if (saved.active !== fActive) {
+				try {
+					await toggleMenu(id);
+				} catch (e) {
+					throw new Error('Active: ' + (e as Error).message, { cause: e });
+				}
 			}
 
 			sheetOpen = false;
 			await refresh();
 			showToast('Saved');
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			showToast(errorMessage(e), 'error');
+			if (touched) await refresh();
 		} finally {
 			saving = false;
 		}
 	}
 	async function remove() {
 		if (editingId == null) return;
-		if (!confirm('Delete this item?')) return;
+		if (!(await ask({ title: 'Delete this item?' }))) return;
 		try {
 			await deleteMenu(editingId);
 			sheetOpen = false;
 			await refresh();
 			showToast('Deleted');
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			showToast(errorMessage(e), 'error');
 		}
 	}
 	$effect(() => {
 		refresh();
 	});
+
+	const rowInput =
+		'h-11 min-w-0 rounded-xl bg-[var(--ios-fill)] px-3 text-[var(--ios-label)] outline-none placeholder:text-[var(--ios-label-tertiary)] focus:ring-2 focus:ring-[var(--ios-blue)] disabled:opacity-70';
 </script>
 
 <NavBar title="Menu">
 	{#snippet trailing()}
-		<div class="flex items-center gap-3">
-			<button type="button" onclick={() => (catSheet = true)} class="text-[var(--ios-blue)]"
-				>Categories</button
-			>
-			<Button variant="plain" onclick={openCreate}>＋</Button>
-		</div>
+		<IconButton icon="print" label="Print menu" href="/menu-generator" />
+		<IconButton icon="category" label="Categories" onclick={() => (catSheet = true)} />
+		<IconButton icon="add" label="Add item" onclick={() => open(null)} disabled={!owner} />
 	{/snippet}
 </NavBar>
+<SegmentedLinks items={CATALOG} label="Menu sections" />
+<OwnerOnlyBanner />
 
-<div class="space-y-5 px-4 pt-2 pb-6">
-	{#if loading}
-		<Spinner />
+<div class="space-y-5 px-4 pt-1 pb-6">
+	{#if !loaded}
+		<Skeleton rows={6} />
+	{:else if errored}
+		<EmptyState icon="error" title="Couldn't load the menu" subtitle="Try again later.">
+			{#snippet action()}<Button variant="tinted" onclick={refresh}>Try again</Button>{/snippet}
+		</EmptyState>
 	{:else if menus.length === 0}
-		<EmptyState title="No items" subtitle="Add your first menu item.">
-			{#snippet action()}<Button onclick={openCreate}>Add Item</Button>{/snippet}
+		<EmptyState icon="local_cafe" title="No items" subtitle="Add your first menu item.">
+			{#snippet action()}
+				{#if owner}<Button onclick={() => open(null)}>Add item</Button>{/if}
+			{/snippet}
 		</EmptyState>
 	{:else}
-		{#each sections as section (section.cid)}
-			<div>
-				<p class="mb-2 px-1 text-sm font-medium text-[var(--ios-label-secondary)]">
-					{section.name}
-				</p>
-				<Card padded={false}>
-					{#each section.items as m, i (m.id)}
-						<ListRow divider={i < section.items.length - 1} onclick={() => openEdit(m)}>
-							<span class="font-medium text-[var(--ios-label)]">
-								{#if m.favourite}<span class="text-[var(--ios-yellow,#ffcc00)]">★</span
-									>{/if}{m.name}
-								{#if m.image_id != null}
-									<span class="text-xs text-[var(--ios-label-tertiary)]" title="Has a display photo"
-										>📷</span
-									>
-								{/if}
-							</span>
-							{#snippet trailing()}
-								<div class="flex items-center gap-3">
-									<span class="text-[var(--ios-label-secondary)]">{priceLabel(m)}</span>
-									<button
-										type="button"
-										onclick={(e) => {
-											e.stopPropagation();
-											toggle(m);
-										}}
-										class="rounded-full px-2 py-0.5 text-xs {m.active
-											? 'bg-[var(--ios-green)]/15 text-[var(--ios-green)]'
-											: 'bg-[var(--ios-fill)] text-[var(--ios-label-secondary)]'}"
-									>
-										{m.active ? 'On' : 'Off'}
-									</button>
-								</div>
-							{/snippet}
-						</ListRow>
-					{/each}
-				</Card>
-			</div>
-		{/each}
+		<div class="space-y-5" use:staggerIn>
+			{#each sections as section (section.cid)}
+				<section aria-labelledby="cat-{section.cid ?? 'none'}">
+					<h2
+						id="cat-{section.cid ?? 'none'}"
+						class="mb-2 px-1 text-sm font-medium text-[var(--ios-label-secondary)]"
+					>
+						{section.name}
+					</h2>
+					<Card padded={false}>
+						{#each section.items as m, i (m.id)}
+							<ListRow divider={i < section.items.length - 1} onclick={() => open(m)}>
+								<span class="flex items-center gap-1.5 font-medium text-[var(--ios-label)]">
+									{#if m.favourite}
+										<Icon
+											name="star"
+											filled
+											size={18}
+											label="Favourite"
+											class="shrink-0 text-[var(--ios-favourite)]"
+										/>
+									{/if}
+									<span class="min-w-0 truncate">{m.name}</span>
+									{#if m.image_id != null}
+										<Icon
+											name="photo_camera"
+											size={16}
+											label="Has a display photo"
+											class="shrink-0 text-[var(--ios-label-secondary)]"
+										/>
+									{/if}
+								</span>
+								<span class="mt-0.5 block text-sm text-[var(--ios-label-secondary)] tabular-nums">
+									{priceLabel(m)}
+								</span>
+								{#snippet trailing()}
+									<div class="flex items-center gap-2">
+										<button
+											type="button"
+											aria-pressed={m.active}
+											aria-label="{m.name} available"
+											disabled={!owner || toggling === m.id}
+											onclick={(e) => {
+												e.stopPropagation();
+												toggle(m);
+											}}
+											use:pressable
+											class="flex min-h-11 min-w-12 items-center justify-center disabled:cursor-default"
+										>
+											<span
+												class="rounded-full px-2.5 py-0.5 text-xs font-medium {m.active
+													? 'bg-[var(--ios-success-soft)] text-[var(--ios-success-text)]'
+													: 'bg-[var(--ios-fill)] text-[var(--ios-on-fill-secondary)]'}"
+											>
+												{m.active ? 'On' : 'Off'}
+											</span>
+										</button>
+									</div>
+								{/snippet}
+							</ListRow>
+						{/each}
+					</Card>
+				</section>
+			{/each}
+		</div>
 	{/if}
 </div>
 
@@ -418,63 +489,84 @@
 	onselect={(v) => typeof v === 'number' && attachShared(v)}
 />
 
-<BottomSheet bind:open={sheetOpen} title={editingId == null ? 'New Item' : 'Edit Item'}>
-	<div class="space-y-4 pb-6">
-		<TextField label="Name" bind:value={fName} placeholder="e.g. Iced Coffee" />
-		<TextField label="VFD name (≤20)" bind:value={fVfd} placeholder="ICED COFFEE" />
-		<div>
-			<TextField label="Price (฿)" bind:value={fPrice} inputmode="decimal" placeholder="50.00" />
-			{#if hasBase}
-				<p class="mt-1 text-xs text-[var(--ios-label-tertiary)]">
-					Ignored — base options set the price.
-				</p>
-			{/if}
-		</div>
-		<div>
-			<span class="mb-1 block text-sm text-[var(--ios-label-secondary)]">Category</span>
-			<select
-				bind:value={fCat}
-				class="h-11 w-full rounded-xl bg-[var(--ios-fill)] px-3 text-[var(--ios-label)]"
-			>
-				<option value={null}>Uncategorized</option>
-				{#each cats as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
-			</select>
-		</div>
-		<Card><Toggle label="Active" bind:checked={fActive} /></Card>
-		<Card><Toggle label="★ Favourite (pinned under All at POS)" bind:checked={fFav} /></Card>
+<BottomSheet
+	bind:open={sheetOpen}
+	title={editingId == null ? 'New item' : owner ? 'Edit item' : 'Item'}
+	closeLabel={owner ? 'Cancel' : 'Close'}
+	{dirty}
+>
+	{#snippet trailing()}
+		{#if owner}
+			<Button size="sm" onclick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Button>
+		{/if}
+	{/snippet}
+	<div class="space-y-5 pb-2">
+		<TextField
+			label="Name"
+			bind:value={fName}
+			bind:input={nameInput}
+			placeholder="e.g. Iced Coffee"
+			error={nameError}
+			disabled={!owner}
+		/>
+		<TextField
+			label="VFD name (≤20)"
+			bind:value={fVfd}
+			placeholder="ICED COFFEE"
+			maxlength={20}
+			disabled={!owner}
+		/>
+		<TextField
+			label="Price (฿)"
+			bind:value={fPrice}
+			inputmode="decimal"
+			placeholder="50.00"
+			hint={hasBase ? 'Ignored — base options set the price.' : ''}
+			disabled={!owner}
+		/>
+		<SelectField label="Category" bind:value={fCat} options={catOptions} disabled={!owner} />
+		<Card>
+			<Toggle label="Active" bind:checked={fActive} disabled={!owner} />
+			<div class="my-1 border-t border-[var(--ios-separator)]"></div>
+			<Toggle label="Favourite (pinned under All at POS)" bind:checked={fFav} disabled={!owner} />
+		</Card>
 
 		<!-- Display photo -->
-		<div>
-			<span class="mb-1 block text-sm text-[var(--ios-label-secondary)]"
-				>Photo (for the customer display)</span
-			>
+		<section aria-labelledby="photo-h">
+			<h3 id="photo-h" class="mb-1 text-sm text-[var(--ios-label-secondary)]">
+				Photo (for the customer display)
+			</h3>
 			{#if editingId == null}
-				<p class="text-xs text-[var(--ios-label-tertiary)]">
+				<p class="text-sm text-[var(--ios-label-secondary)]">
 					Save the item first, then add a photo.
 				</p>
 			{:else}
 				<div class="flex items-center gap-4">
 					<div
-						class="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[var(--ios-fill)]"
+						class="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[var(--ios-fill)] text-[var(--ios-label-secondary)]"
 					>
 						{#if fPhotoPreview}
-							<img src={fPhotoPreview.url} alt="" class="h-full w-full object-cover" />
+							<img src={fPhotoPreview.url} alt={fName} class="h-full w-full object-cover" />
 						{:else if fImageId != null}
-							<span class="text-2xl" title="Photo attached — preview unavailable until replaced"
-								>📷</span
-							>
+							<Icon
+								name="photo_camera"
+								size={28}
+								label="Photo attached — preview unavailable until replaced"
+							/>
 						{:else}
-							<span class="text-xs text-[var(--ios-label-tertiary)]">None</span>
+							<span class="text-xs">None</span>
 						{/if}
 					</div>
-					<div class="flex gap-2">
-						<Button variant="tinted" onclick={choosePhoto} disabled={photoBusy}>
-							{fImageId != null ? 'Replace' : 'Upload'}
-						</Button>
-						{#if fImageId != null}
-							<Button variant="plain" onclick={removePhoto} disabled={photoBusy}>Remove</Button>
-						{/if}
-					</div>
+					{#if owner}
+						<div class="flex flex-wrap gap-2">
+							<Button variant="tinted" onclick={choosePhoto} disabled={photoBusy}>
+								{fImageId != null ? 'Replace' : 'Upload'}
+							</Button>
+							{#if fImageId != null}
+								<Button variant="plain" onclick={removePhoto} disabled={photoBusy}>Remove</Button>
+							{/if}
+						</div>
+					{/if}
 					<input
 						bind:this={photoInput}
 						type="file"
@@ -484,120 +576,151 @@
 					/>
 				</div>
 			{/if}
-		</div>
+		</section>
 
 		<!-- Base options -->
-		<div>
-			<span class="mb-1 block text-sm text-[var(--ios-label-secondary)]"
-				>Base options (name · ฿ absolute price)</span
-			>
+		<section aria-labelledby="base-h">
+			<h3 id="base-h" class="mb-1 text-sm text-[var(--ios-label-secondary)]">
+				Base options (name · ฿ absolute price)
+			</h3>
 			<div class="space-y-2">
 				{#each baseRows as row, i (i)}
 					<div class="flex items-center gap-2">
 						<input
 							bind:value={row.name}
+							aria-label="Base option {i + 1} name"
 							placeholder="e.g. Iced"
-							class="h-11 flex-1 rounded-xl bg-[var(--ios-fill)] px-3 text-[var(--ios-label)] outline-none"
+							disabled={!owner}
+							class="{rowInput} flex-1"
 						/>
 						<input
 							bind:value={row.price}
+							aria-label="Base option {i + 1} price"
 							inputmode="decimal"
 							placeholder="50.00"
-							class="h-11 w-24 rounded-xl bg-[var(--ios-fill)] px-3 text-[var(--ios-label)] outline-none"
+							disabled={!owner}
+							class="{rowInput} w-24"
 						/>
-						<button
-							type="button"
-							aria-label="Remove"
-							onclick={() => removeBase(i)}
-							class="px-2 text-[var(--ios-red)]">✕</button
-						>
+						{#if owner}
+							<IconButton
+								icon="do_not_disturb_on"
+								label="Remove base option {i + 1}"
+								tone="destructive"
+								onclick={() => removeBase(i)}
+							/>
+						{/if}
 					</div>
 				{/each}
 			</div>
-			<button type="button" onclick={addBase} class="mt-2 text-[var(--ios-blue)]"
-				>＋ Add base option</button
-			>
-		</div>
+			{#if owner}
+				<div class="mt-1 flex">
+					<Button variant="plain" size="sm" onclick={addBase}>
+						<Icon name="add" size={20} />Add base option
+					</Button>
+				</div>
+			{/if}
+		</section>
 
 		<!-- Option groups -->
-		<div>
-			<span class="mb-1 block text-sm text-[var(--ios-label-secondary)]">Option groups</span>
+		<section aria-labelledby="groups-h">
+			<h3 id="groups-h" class="mb-1 text-sm text-[var(--ios-label-secondary)]">Option groups</h3>
 			<div class="space-y-3">
 				{#each groupEntries as entry, i (i)}
 					<Card>
-						<div class="flex items-center justify-between">
-							<span class="font-medium text-[var(--ios-label)]">{entry.name || 'Group'}</span>
-							<button
-								type="button"
-								aria-label="Detach"
-								onclick={() => detach(i)}
-								class="text-[var(--ios-red)]">Remove</button
+						<div class="flex items-center justify-between gap-2">
+							<span class="min-w-0 truncate font-medium text-[var(--ios-label)]"
+								>{entry.name || 'Group'}</span
 							>
+							{#if owner}
+								<Button
+									variant="plain"
+									size="sm"
+									label="Remove group {entry.name || i + 1}"
+									onclick={() => detach(i)}
+								>
+									<span class="text-[var(--ios-red)]">Remove</span>
+								</Button>
+							{/if}
 						</div>
-						<label class="mt-2 flex items-center justify-between">
-							<span class="text-sm text-[var(--ios-label-secondary)]"
-								>Customize (private to this item)</span
-							>
-							<input
-								type="checkbox"
+						{#if entry.kind === 'shared' || entry.sourceId != null}
+							<Toggle
+								label="Customize (private to this item)"
 								checked={entry.kind === 'isolated'}
 								onchange={() => toggleCustomize(i)}
+								disabled={!owner}
 							/>
-						</label>
+						{/if}
 						{#if entry.kind === 'isolated'}
 							<div class="mt-2 space-y-2">
 								<input
 									bind:value={entry.name}
+									aria-label="Group name"
 									placeholder="Group name"
-									class="h-10 w-full rounded-lg bg-[var(--ios-fill)] px-3 text-[var(--ios-label)] outline-none"
+									disabled={!owner}
+									class="{rowInput} w-full"
 								/>
 								{#each entry.options as opt, k (k)}
 									<div class="flex items-center gap-2">
 										<input
 											bind:value={opt.name}
+											aria-label="Option {k + 1} name"
 											placeholder="Option"
-											class="h-10 flex-1 rounded-lg bg-[var(--ios-fill)] px-3 text-[var(--ios-label)] outline-none"
+											disabled={!owner}
+											class="{rowInput} flex-1"
 										/>
 										<input
 											bind:value={opt.delta}
+											aria-label="Option {k + 1} price change"
 											inputmode="decimal"
 											placeholder="±0.00"
-											class="h-10 w-20 rounded-lg bg-[var(--ios-fill)] px-3 text-[var(--ios-label)] outline-none"
+											disabled={!owner}
+											class="{rowInput} w-24"
 										/>
-										<button
-											type="button"
-											aria-label="Remove option"
-											onclick={() => removeOpt(i, k)}
-											class="px-1 text-[var(--ios-red)]">✕</button
-										>
+										{#if owner}
+											<IconButton
+												icon="do_not_disturb_on"
+												label="Remove option {k + 1}"
+												tone="destructive"
+												onclick={() => removeOpt(i, k)}
+											/>
+										{/if}
 									</div>
 								{/each}
-								<button type="button" onclick={() => addOpt(i)} class="text-[var(--ios-blue)]"
-									>＋ Add option</button
-								>
+								{#if owner}
+									<div class="mt-1 flex">
+										<Button variant="plain" size="sm" onclick={() => addOpt(i)}>
+											<Icon name="add" size={20} />Add option
+										</Button>
+									</div>
+								{/if}
 							</div>
 						{:else}
-							<div class="mt-2 text-sm text-[var(--ios-label-secondary)]">
+							<p class="mt-2 text-sm text-[var(--ios-label-secondary)]">
 								Shared preset · {entry.options.length} options · syncs with the preset
-							</div>
+							</p>
 						{/if}
 					</Card>
 				{/each}
 			</div>
-			<div class="mt-2 flex gap-3">
-				<button
-					type="button"
-					onclick={() => (pickerOpen = true)}
-					class="text-[var(--ios-blue)]"
-					disabled={attachablePresets.length === 0}>＋ Attach preset</button
-				>
-				<button type="button" onclick={addOneOff} class="text-[var(--ios-blue)]"
-					>＋ New one-off group</button
-				>
-			</div>
-		</div>
+			{#if owner}
+				<div class="mt-1 flex flex-wrap gap-1">
+					<Button
+						variant="plain"
+						size="sm"
+						onclick={() => (pickerOpen = true)}
+						disabled={attachablePresets.length === 0}
+					>
+						<Icon name="add" size={20} />Attach preset
+					</Button>
+					<Button variant="plain" size="sm" onclick={addOneOff}>
+						<Icon name="add" size={20} />New one-off group
+					</Button>
+				</div>
+			{/if}
+		</section>
 
-		<Button onclick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Button>
-		{#if editingId != null}<Button variant="destructive" onclick={remove}>Delete</Button>{/if}
+		{#if editingId != null && owner}
+			<Button variant="destructive" onclick={remove}>Delete item</Button>
+		{/if}
 	</div>
 </BottomSheet>
