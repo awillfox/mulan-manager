@@ -1,6 +1,11 @@
 <script lang="ts">
 	import BottomSheet from '$lib/components/ios/BottomSheet.svelte';
-	import { showToast } from '$lib/components/ios/toast.svelte';
+	import Toggle from '$lib/components/ios/Toggle.svelte';
+	import Stepper from '$lib/components/ios/Stepper.svelte';
+	import SelectField from '$lib/components/ios/SelectField.svelte';
+	import Button from '$lib/components/ios/Button.svelte';
+	import Icon from '$lib/components/ios/Icon.svelte';
+	import { showToast, errorMessage } from '$lib/components/ios/toast.svelte';
 	import { baht } from '$lib/format';
 	import type { OrderRow } from '$lib/api/reports';
 	import {
@@ -49,11 +54,12 @@
 		if (!open || reasons.length > 0) return;
 		listVoidReasons()
 			.then((r) => (reasons = r))
-			.catch((e) => showToast((e as Error).message, 'error'));
+			.catch((e) => showToast(errorMessage(e), 'error'));
 	});
 
 	$effect(() => {
-		if (whole && order) qtys = Object.fromEntries(order.line_items.map((li) => [li.id, remaining(li)]));
+		if (whole && order)
+			qtys = Object.fromEntries(order.line_items.map((li) => [li.id, remaining(li)]));
 	});
 
 	const anySelected = $derived(whole || Object.values(qtys).some((n) => n > 0));
@@ -64,6 +70,20 @@
 			!previewError &&
 			preview !== null &&
 			!previewLoading
+	);
+
+	// Any input → closing the sheet asks "Discard changes?" first.
+	const dirty = $derived(anySelected || reason !== '' || text !== '');
+	const reasonOptions = $derived(reasons.map((r) => ({ label: r.label, value: r.code })));
+	// Says why Confirm is unavailable instead of a silent disabled button.
+	const blocker = $derived(
+		!anySelected
+			? 'Choose what to void.'
+			: !reasonValid(reason, text)
+				? reason === OTHER
+					? 'Describe the reason.'
+					: 'Choose a reason.'
+				: ''
 	);
 
 	// Live refund preview, debounced. The preview runs the real void in a
@@ -121,103 +141,112 @@
 		try {
 			const r = await voidOrder(order.code, buildVoidReq(whole, qtys, reason, text));
 			showToast(
-				r.manual_refund ? `Voided — refund ${baht(r.refund_amount)} manually` : `Voided — hand back ${baht(r.refund_amount)}`,
+				r.manual_refund
+					? `Voided — refund ${baht(r.refund_amount)} manually`
+					: `Voided — hand back ${baht(r.refund_amount)}`,
 				'info'
 			);
 			open = false;
 			onDone();
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			showToast(errorMessage(e), 'error');
 		} finally {
 			busy = false;
 		}
 	}
 </script>
 
-<BottomSheet bind:open title={order ? `Void ${order.code}` : 'Void'}>
+<BottomSheet bind:open title={order ? `Void ${order.code}` : 'Void'} {dirty}>
 	{#if order}
-		<div class="space-y-4 px-5 pb-6 text-sm">
-			<label class="flex items-center justify-between">
-				<span class="text-[var(--ios-label)]">Void whole order</span>
-				<input type="checkbox" bind:checked={whole} />
-			</label>
+		<div class="space-y-5 px-5 pb-6 text-sm">
+			<Toggle label="Void whole order" bind:checked={whole} />
 
-			<div class="space-y-2">
+			<section aria-label="Items to void" class="space-y-1">
 				{#each order.line_items as li (li.id)}
 					{@const max = remaining(li)}
-					<div class="flex items-center justify-between gap-3" class:opacity-40={max === 0}>
-						<span class="text-[var(--ios-label)]">
+					{@const n = qtys[li.id] ?? 0}
+					<div class="flex items-center justify-between gap-3" class:opacity-50={max === 0}>
+						<span class="min-w-0 text-[var(--ios-label)]">
 							{li.name}{li.base_option_name ? ` (${li.base_option_name})` : ''}
-							<span class="text-[var(--ios-label-secondary)]">· {max} left</span>
+							<span class="block text-xs text-[var(--ios-label-secondary)]">{max} left</span>
 						</span>
-						<div class="flex items-center gap-2">
-							<button
-								class="h-8 w-8 rounded-full bg-[var(--ios-fill)] disabled:opacity-40"
-								disabled={whole || max === 0 || (qtys[li.id] ?? 0) === 0}
-								onclick={() => step(li.id, -1, max)}>−</button
+						<Stepper
+							label="{li.name} void quantity"
+							canDec={!whole && max > 0 && n > 0}
+							canInc={!whole && max > 0 && n < max}
+							ondec={() => step(li.id, -1, max)}
+							oninc={() => step(li.id, 1, max)}
+						>
+							<span class="w-8 text-center text-base font-semibold tabular-nums" aria-live="polite"
+								>{n}</span
 							>
-							<span class="w-6 text-center font-mono">{qtys[li.id] ?? 0}</span>
-							<button
-								class="h-8 w-8 rounded-full bg-[var(--ios-fill)] disabled:opacity-40"
-								disabled={whole || max === 0 || (qtys[li.id] ?? 0) >= max}
-								onclick={() => step(li.id, 1, max)}>+</button
-							>
-						</div>
+						</Stepper>
 					</div>
 				{/each}
+			</section>
+
+			<SelectField
+				label="เหตุผล (Reason)"
+				bind:value={reason}
+				options={reasonOptions}
+				placeholder="— เลือกเหตุผล —"
+			/>
+			{#if reason === OTHER}
+				<label class="block">
+					<span class="sr-only">Other reason</span>
+					<textarea
+						bind:value={text}
+						maxlength="500"
+						rows="2"
+						placeholder="โปรดระบุเหตุผล"
+						class="w-full rounded-xl bg-[var(--ios-fill)] px-3 py-2.5 text-base text-[var(--ios-label)] outline-none placeholder:text-[var(--ios-label-tertiary)] focus:ring-2 focus:ring-[var(--ios-blue)]"
+					></textarea>
+				</label>
+			{/if}
+
+			<div aria-live="polite">
+				{#if previewError}
+					<p role="alert" class="flex items-start gap-2 text-[var(--ios-red)]">
+						<Icon name="error" size={18} filled class="mt-px shrink-0" />{previewError}
+					</p>
+				{:else if previewLoading}
+					<p class="flex items-center gap-2 text-[var(--ios-label-secondary)]">
+						<span
+							class="motion-essential h-4 w-4 animate-spin rounded-full border-2 border-[var(--ios-fill)] border-t-[var(--ios-label-secondary)]"
+							aria-hidden="true"
+						></span>Calculating…
+					</p>
+				{:else if preview}
+					<div class="space-y-1 rounded-xl bg-[var(--ios-fill)] p-3">
+						<div class="flex justify-between text-base font-semibold text-[var(--ios-label)]">
+							<span>Refund</span><span class="tabular-nums">{baht(preview.refund_amount)}</span>
+						</div>
+						{#if preview.manual_refund}
+							<p class="text-[var(--ios-label-secondary)]">
+								Paid by {preview.refund_method || 'unknown method'} — refund manually; drawer is not touched.
+							</p>
+						{:else}
+							{#each breakdownLines(preview.refund_breakdown) as line (line)}
+								<p class="text-[var(--ios-label-secondary)]">Hand back {line}</p>
+							{/each}
+						{/if}
+						{#if preview.points_reversed > 0}
+							<p class="text-[var(--ios-label-secondary)]">
+								Member points reversed: {preview.points_reversed}
+							</p>
+						{/if}
+					</div>
+				{/if}
 			</div>
 
-			<label class="block space-y-1">
-				<span class="text-[var(--ios-label-secondary)]">เหตุผล (Reason)</span>
-				<select
-					bind:value={reason}
-					class="w-full rounded-lg border border-[var(--ios-separator)] bg-[var(--ios-card)] px-2 py-2 text-[var(--ios-label)]"
+			<div class="grid gap-2">
+				<Button variant="destructive" disabled={!canSubmit} onclick={confirm}
+					>{busy ? 'Voiding…' : 'Confirm void'}</Button
 				>
-					<option value="" disabled>— เลือกเหตุผล —</option>
-					{#each reasons as r (r.code)}
-						<option value={r.code}>{r.label}</option>
-					{/each}
-				</select>
-			</label>
-			{#if reason === OTHER}
-				<textarea
-					bind:value={text}
-					maxlength="500"
-					rows="2"
-					placeholder="โปรดระบุเหตุผล"
-					class="w-full rounded-lg border border-[var(--ios-separator)] bg-[var(--ios-card)] px-2 py-2 text-[var(--ios-label)]"
-				></textarea>
-			{/if}
-
-			{#if previewError}
-				<p class="text-[var(--ios-red)]">{previewError}</p>
-			{:else if previewLoading}
-				<p class="text-[var(--ios-label-secondary)]">Calculating…</p>
-			{:else if preview}
-				<div class="space-y-1 rounded-xl bg-[var(--ios-fill)] p-3">
-					<div class="flex justify-between font-semibold">
-						<span>Refund</span><span class="font-mono">{baht(preview.refund_amount)}</span>
-					</div>
-					{#if preview.manual_refund}
-						<p class="text-[var(--ios-label-secondary)]">
-							Paid by {preview.refund_method || 'unknown method'} — refund manually; drawer is not touched.
-						</p>
-					{:else}
-						{#each breakdownLines(preview.refund_breakdown) as line (line)}
-							<p class="text-[var(--ios-label-secondary)]">Hand back {line}</p>
-						{/each}
-					{/if}
-					{#if preview.points_reversed > 0}
-						<p class="text-[var(--ios-label-secondary)]">Member points reversed: {preview.points_reversed}</p>
-					{/if}
-				</div>
-			{/if}
-
-			<button
-				class="w-full rounded-xl bg-[var(--ios-red)] py-3 font-semibold text-white disabled:opacity-40"
-				disabled={!canSubmit}
-				onclick={confirm}>{busy ? 'Voiding…' : 'Confirm void'}</button
-			>
+				{#if blocker}
+					<p class="text-center text-xs text-[var(--ios-label-secondary)]">{blocker}</p>
+				{/if}
+			</div>
 		</div>
 	{/if}
 </BottomSheet>

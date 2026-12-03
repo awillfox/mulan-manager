@@ -1,3 +1,11 @@
 @import 'tailwindcss';
 @plugin '@tailwindcss/forms';
 @plugin '@tailwindcss/typography';
+
+/* Window size classes (spec §4): compact < 600 ≤ medium < 840 ≤ expanded.
+   Use `medium:` / `expanded:` variants for layout; Tailwind's md/lg remain
+   available but new layout code should use these. */
+@theme {
+	--breakpoint-medium: 600px;
+	--breakpoint-expanded: 840px;
+}

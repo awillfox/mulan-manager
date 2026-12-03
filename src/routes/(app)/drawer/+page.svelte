@@ -1,9 +1,14 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import NavBar from '$lib/components/ios/NavBar.svelte';
+	import OwnerOnlyBanner from '$lib/components/ios/OwnerOnlyBanner.svelte';
 	import Card from '$lib/components/ios/Card.svelte';
-	import Spinner from '$lib/components/ios/Spinner.svelte';
-	import { showToast } from '$lib/components/ios/toast.svelte';
+	import Button from '$lib/components/ios/Button.svelte';
+	import Stepper from '$lib/components/ios/Stepper.svelte';
+	import Skeleton from '$lib/components/ios/Skeleton.svelte';
+	import EmptyState from '$lib/components/ios/EmptyState.svelte';
+	import { showToast, errorMessage } from '$lib/components/ios/toast.svelte';
+	import { isOwner } from '$lib/role.svelte';
+	import { PARENT } from '$lib/nav';
 	import { getDenominations, setDenominations } from '$lib/api/cashdrawer';
 
 	// Denominations in satang (string keys match the backend), largest first.
@@ -20,26 +25,37 @@
 	];
 
 	let counts = $state<Record<string, number>>({});
-	let loading = $state(true);
+	let loaded = $state(false);
+	let errored = $state(false);
 	let saving = $state(false);
+	let snapshot = $state('');
 
+	const owner = $derived(isOwner());
+	// Integer satang sum, converted to baht once for display.
 	const total = $derived(
 		DENOMS.reduce((sum, d) => sum + Number(d.satang) * (counts[d.satang] || 0), 0) / 100
 	);
+	const dirty = $derived(loaded && JSON.stringify(counts) !== snapshot);
 
-	const fmt = (n: number) => '฿' + n.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+	const fmt = (n: number) =>
+		'฿' + n.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+	function apply(d: { counts?: Record<string, number> }) {
+		const next: Record<string, number> = {};
+		for (const { satang } of DENOMS) next[satang] = (d.counts && d.counts[satang]) || 0;
+		counts = next;
+		snapshot = JSON.stringify(next);
+	}
 
 	async function refresh() {
-		loading = true;
 		try {
-			const d = await getDenominations();
-			const next: Record<string, number> = {};
-			for (const { satang } of DENOMS) next[satang] = (d.counts && d.counts[satang]) || 0;
-			counts = next;
+			apply(await getDenominations());
+			errored = false;
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			if (!loaded) errored = true;
+			showToast(errorMessage(e), 'error');
 		} finally {
-			loading = false;
+			loaded = true;
 		}
 	}
 
@@ -54,77 +70,85 @@
 	async function save() {
 		saving = true;
 		try {
-			const d = await setDenominations(counts);
-			const next: Record<string, number> = {};
-			for (const { satang } of DENOMS) next[satang] = (d.counts && d.counts[satang]) || 0;
-			counts = next;
+			apply(await setDenominations(counts));
 			showToast('Cash drawer updated');
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			showToast(errorMessage(e), 'error');
 		} finally {
 			saving = false;
 		}
 	}
 
-	onMount(refresh);
+	$effect(() => {
+		refresh();
+	});
 </script>
 
-<NavBar title="Cash Drawer" />
+<NavBar title="Cash Drawer" back={PARENT['/drawer']} />
+<OwnerOnlyBanner />
 
-<div class="space-y-5 px-4 pt-2 pb-28">
+<div class="space-y-4 px-4 pt-1 pb-6">
 	<p class="px-1 text-sm text-[var(--ios-label-secondary)]">
 		Count the bills and coins in the drawer and set how many of each are present.
 	</p>
 
-	{#if loading}
-		<div class="flex justify-center py-16"><Spinner /></div>
+	{#if !loaded}
+		<Skeleton rows={9} />
+	{:else if errored}
+		<EmptyState icon="error" title="Couldn't load the drawer" subtitle="Try again later.">
+			{#snippet action()}<Button variant="tinted" onclick={refresh}>Try again</Button>{/snippet}
+		</EmptyState>
 	{:else}
 		<Card padded={false}>
 			{#each DENOMS as d, i (d.satang)}
 				<div
-					class="flex items-center justify-between gap-3 px-4 py-3 {i < DENOMS.length - 1
+					class="flex items-center justify-between gap-3 px-4 py-2 {i < DENOMS.length - 1
 						? 'border-b border-[var(--ios-separator)]'
 						: ''}"
 				>
-					<span class="w-20 font-medium text-[var(--ios-label)]">{d.label}</span>
-					<div class="flex flex-1 items-center justify-end gap-3">
-						<button
-							type="button"
-							aria-label="decrease"
-							onclick={() => bump(d.satang, -1)}
-							class="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--ios-fill)] text-2xl text-[var(--ios-label)] active:opacity-60"
-						>−</button>
+					<span id="denom-{d.satang}" class="w-16 font-medium text-[var(--ios-label)] tabular-nums"
+						>{d.label}</span
+					>
+					<Stepper
+						label="{d.label} count"
+						canDec={owner && (counts[d.satang] || 0) > 0}
+						canInc={owner}
+						ondec={() => bump(d.satang, -1)}
+						oninc={() => bump(d.satang, 1)}
+					>
 						<input
 							type="number"
 							min="0"
 							inputmode="numeric"
+							aria-labelledby="denom-{d.satang}"
+							disabled={!owner}
 							value={counts[d.satang] || 0}
 							oninput={(e) => setCount(d.satang, e.currentTarget.value)}
-							class="w-20 rounded-lg border border-[var(--ios-separator)] bg-[var(--ios-bg)] py-2 text-center text-lg font-semibold tabular-nums text-[var(--ios-label)]"
+							class="h-11 w-16 rounded-lg border-0 bg-[var(--ios-fill)] text-center text-lg font-semibold text-[var(--ios-label)] tabular-nums focus:ring-2 focus:ring-[var(--ios-blue)] disabled:opacity-70"
 						/>
-						<button
-							type="button"
-							aria-label="increase"
-							onclick={() => bump(d.satang, 1)}
-							class="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--ios-fill)] text-2xl text-[var(--ios-label)] active:opacity-60"
-						>+</button>
-					</div>
+					</Stepper>
 				</div>
 			{/each}
 		</Card>
-
-		<div class="flex items-center justify-between px-1">
-			<span class="text-sm text-[var(--ios-label-secondary)]">Total in drawer</span>
-			<span class="text-xl font-semibold tabular-nums text-[var(--ios-label)]">{fmt(total)}</span>
-		</div>
-
-		<button
-			type="button"
-			onclick={save}
-			disabled={saving}
-			class="flex h-12 w-full items-center justify-center rounded-xl bg-[var(--ios-blue)] px-5 font-semibold text-white transition active:scale-[0.99] disabled:opacity-40"
-		>
-			{saving ? 'Saving…' : 'Save drawer'}
-		</button>
 	{/if}
 </div>
+
+{#if loaded && !errored}
+	<!-- Total stays visible while counting (spec §4); Save sits next to it. -->
+	<div
+		class="sticky bottom-[calc(var(--tab-h)+env(safe-area-inset-bottom))] z-20 border-t border-[var(--ios-separator)] bg-[var(--ios-nav-blur)] px-4 py-3 backdrop-blur-xl expanded:bottom-0"
+		style="-webkit-backdrop-filter: blur(20px)"
+	>
+		<div class="flex items-center justify-between gap-3">
+			<div role="status">
+				<p class="text-xs text-[var(--ios-label-secondary)]">
+					Total in drawer{dirty ? ' · unsaved' : ''}
+				</p>
+				<p class="text-xl font-semibold text-[var(--ios-label)] tabular-nums">{fmt(total)}</p>
+			</div>
+			{#if owner}
+				<Button onclick={save} disabled={saving}>{saving ? 'Saving…' : 'Save drawer'}</Button>
+			{/if}
+		</div>
+	</div>
+{/if}

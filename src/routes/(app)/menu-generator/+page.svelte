@@ -1,12 +1,18 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import NavBar from '$lib/components/ios/NavBar.svelte';
 	import Card from '$lib/components/ios/Card.svelte';
 	import Button from '$lib/components/ios/Button.svelte';
 	import TextField from '$lib/components/ios/TextField.svelte';
 	import Spinner from '$lib/components/ios/Spinner.svelte';
+	import Skeleton from '$lib/components/ios/Skeleton.svelte';
 	import EmptyState from '$lib/components/ios/EmptyState.svelte';
-	import { showToast } from '$lib/components/ios/toast.svelte';
+	import IconButton from '$lib/components/ios/IconButton.svelte';
+	import Icon from '$lib/components/ios/Icon.svelte';
+	import { showToast, errorMessage } from '$lib/components/ios/toast.svelte';
+	import { reduced } from '$lib/motion';
+	import { isOwner } from '$lib/role.svelte';
+	import { PARENT } from '$lib/nav';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { dndzone } from 'svelte-dnd-action';
 	import { listMenus, reorderMenus, type Menu } from '$lib/api/menus';
 	import { listCategories, type Category } from '$lib/api/categories';
@@ -42,17 +48,25 @@
 	let runToken = 0;
 	let committing = $state(false);
 
-	onMount(async () => {
+	// PATCH /menus/reorder is owner-only; staff can still build the PDF.
+	const owner = $derived(isOwner());
+
+	async function load() {
+		loading = true;
+		err = '';
 		try {
 			const [m, c, s] = await Promise.all([listMenus(), listCategories(), getSettings()]);
 			menus = m;
 			categories = c;
 			brand.title = s.shop_name || 'Menu';
 		} catch (e) {
-			err = (e as Error).message;
+			err = errorMessage(e);
 		} finally {
 			loading = false;
 		}
+	}
+	$effect(() => {
+		load();
 	});
 
 	const sheet = $derived(buildMenuSheet(menus, categories));
@@ -66,11 +80,10 @@
 
 	// Generator-only: menu ids hidden from the PDF (never sent to the backend,
 	// not persisted). The Excel export deliberately ignores this.
-	let excluded = $state<Set<number>>(new Set());
+	const excluded = new SvelteSet<number>();
 	function toggleExcluded(id: number) {
-		const next = new Set(excluded);
-		next.has(id) ? next.delete(id) : next.add(id);
-		excluded = next;
+		if (excluded.has(id)) excluded.delete(id);
+		else excluded.add(id);
 	}
 	const pdfSheet = $derived(filterExcluded(effectiveSheet, excluded));
 	// Items exist, but every one is hidden from the PDF → nothing to render.
@@ -124,8 +137,7 @@
 				await reorderMenus(g.key, ids);
 				menus = await listMenus();
 			} catch (err) {
-				const m = (err as Error).message;
-				showToast(m.includes('403') ? 'Owner only' : m, 'error');
+				showToast(errorMessage(err), 'error');
 				try {
 					menus = await listMenus(); // best-effort reconcile
 				} catch {
@@ -175,7 +187,7 @@
 				blob = out.blob;
 			} catch (e) {
 				if (myToken !== runToken) return;
-				showToast((e as Error).message, 'error');
+				showToast(errorMessage(e), 'error');
 			} finally {
 				if (myToken === runToken) generating = false;
 			}
@@ -204,210 +216,255 @@
 			const wb = await buildMenuWorkbook(effectiveSheet);
 			saveBlob(wb, 'menu.xlsx');
 		} catch (e) {
-			showToast((e as Error).message, 'error');
+			showToast(errorMessage(e), 'error');
 		} finally {
 			exporting = false;
 		}
 	}
 </script>
 
-<NavBar title="Menu Generator" />
+<NavBar title="Menu Generator" back={PARENT['/menu-generator']} />
 
-<div class="space-y-6 px-4 pt-2 pb-6">
+<div class="px-4 pt-1 pb-6">
 	{#if loading}
-		<div class="flex justify-center py-16"><Spinner /></div>
+		<Skeleton rows={8} />
 	{:else if err}
-		<EmptyState title="Couldn't load menus" subtitle={err} />
+		<EmptyState icon="error" title="Couldn't load menus" subtitle={err}>
+			{#snippet action()}<Button variant="tinted" onclick={load}>Try again</Button>{/snippet}
+		</EmptyState>
 	{:else if !hasItems}
-		<EmptyState title="No active menu items" subtitle="Add active items to generate a menu." />
+		<EmptyState
+			icon="local_cafe"
+			title="No active menu items"
+			subtitle="Add active items to generate a menu."
+		/>
 	{:else}
-		<div>
-			<p class="mb-2 px-1 text-sm font-medium text-[var(--ios-label-secondary)]">Branding</p>
-			<Card>
-				<div class="space-y-4">
-					<TextField label="Title" bind:value={brand.title} placeholder="TH Gallery & Café" />
-					<TextField label="Tagline" bind:value={brand.tagline} placeholder="Since 2016" />
-					<TextField label="Subtitle" bind:value={brand.subtitle} placeholder="Gallery & Café" />
-					<TextField label="Hours" bind:value={brand.hours} placeholder="Open daily · 8am – 6pm" />
-					<TextField
-						label="Footer note"
-						bind:value={brand.footer}
-						placeholder="All prices in Thai Baht (฿)"
-					/>
-					<label class="flex items-center justify-between">
-						<span class="text-[var(--ios-label)]">Background</span>
-						<input
-							type="color"
-							bind:value={brand.background}
-							class="h-9 w-14 rounded-lg border border-[var(--ios-separator)] bg-transparent"
-							aria-label="PDF background color"
-						/>
-					</label>
-				</div>
-			</Card>
-		</div>
-
-		<div>
-			<p class="mb-2 px-1 text-sm font-medium text-[var(--ios-label-secondary)]">Items</p>
-			<Card padded={false}>
-				<p class="px-3 pt-3 text-xs text-[var(--ios-label-tertiary)]">
-					Drag ≡ to reorder within a category. Tap the eye to hide an item from the PDF (the Excel
-					export always includes everything). Use ‹ › to move a variant price between empty columns,
-					or tap a faint price to place a flat item into a column.
-				</p>
-				{#each groups as g, gi (g.key ?? 'other')}
-					{@const cols =
-						g.items.map((m) => rowById.get(m.id)?.columns ?? []).find((c) => c.length > 0) ?? []}
-					<p
-						class="px-3 pt-3 pb-1 text-xs font-semibold tracking-wide text-[var(--ios-label-tertiary)]"
-					>
-						{g.title.toUpperCase()}
-					</p>
-					{#if cols.length > 0}
-						<div
-							class="flex items-center gap-2 px-3 pb-1 text-[10px] tracking-wide text-[var(--ios-label-tertiary)] uppercase"
-						>
-							<span class="invisible px-1 text-lg select-none" aria-hidden="true">≡</span>
-							<span class="flex-1"></span>
-							<div class="flex items-center gap-1">
-								{#each cols as c (c)}
-									<span class="w-14 text-right">{columnLabel(c)}</span>
-								{/each}
-							</div>
-							<span class="h-8 w-8"></span>
+		<div class="grid gap-6 expanded:grid-cols-2 expanded:items-start">
+			<div class="space-y-6">
+				<section aria-labelledby="brand-h">
+					<h2 id="brand-h" class="mb-2 px-1 text-sm font-medium text-[var(--ios-label-secondary)]">
+						Branding
+					</h2>
+					<Card>
+						<div class="space-y-4">
+							<TextField label="Title" bind:value={brand.title} placeholder="TH Gallery & Café" />
+							<TextField label="Tagline" bind:value={brand.tagline} placeholder="Since 2016" />
+							<TextField
+								label="Subtitle"
+								bind:value={brand.subtitle}
+								placeholder="Gallery & Café"
+							/>
+							<TextField
+								label="Hours"
+								bind:value={brand.hours}
+								placeholder="Open daily · 8am – 6pm"
+							/>
+							<TextField
+								label="Footer note"
+								bind:value={brand.footer}
+								placeholder="All prices in Thai Baht (฿)"
+							/>
+							<label class="flex min-h-11 items-center justify-between">
+								<span class="text-[var(--ios-label)]">Background</span>
+								<input
+									type="color"
+									bind:value={brand.background}
+									class="h-11 w-16 rounded-lg border border-[var(--ios-separator)] bg-transparent"
+									aria-label="PDF background color"
+								/>
+							</label>
 						</div>
-					{/if}
-					<ul
-						class="divide-y divide-[var(--ios-separator)]"
-						use:dndzone={{
-							items: g.items,
-							flipDurationMs: 150,
-							dropTargetStyle: {},
-							dropFromOthersDisabled: true,
-							dragDisabled: committing
-						}}
-						onconsider={(e) => handleSort(gi, e)}
-						onfinalize={(e) => {
-							handleSort(gi, e);
-							commitOrder(gi);
-						}}
-					>
-						{#each g.items as m (m.id)}
-							{@const hidden = excluded.has(m.id)}
-							{@const partial = partialById.get(m.id)}
-							{@const info = rowById.get(m.id)}
-							{@const cur = partial ? (overrides[m.id] ?? partial.prices) : null}
-							<li class="flex items-center gap-2 px-3 py-2" class:opacity-40={hidden}>
-								<span
-									class="cursor-grab px-1 text-lg text-[var(--ios-label-tertiary)] select-none"
-									aria-hidden="true">≡</span
+					</Card>
+				</section>
+
+				<section aria-labelledby="items-h">
+					<h2 id="items-h" class="mb-2 px-1 text-sm font-medium text-[var(--ios-label-secondary)]">
+						Items
+					</h2>
+					<Card padded={false}>
+						<p class="px-3 pt-3 text-xs text-[var(--ios-label-secondary)]">
+							{#if owner}Drag the handle to reorder within a category.{/if}
+							Tap the eye to hide an item from the PDF (the Excel export always includes everything).
+							Use the arrows to move a variant price between empty columns, or tap a faint price to place
+							a flat item into a column.
+						</p>
+						{#each groups as g, gi (g.key ?? 'other')}
+							{@const cols =
+								g.items.map((m) => rowById.get(m.id)?.columns ?? []).find((c) => c.length > 0) ??
+								[]}
+							<h3
+								class="px-3 pt-3 pb-1 text-xs font-semibold tracking-wide text-[var(--ios-label-secondary)] uppercase"
+							>
+								{g.title}
+							</h3>
+							{#if cols.length > 0}
+								<div
+									class="flex items-center gap-2 px-3 pb-1 text-[11px] tracking-wide text-[var(--ios-label-secondary)] uppercase"
+									aria-hidden="true"
 								>
-								<span class="flex-1 text-[var(--ios-label)]" class:line-through={hidden}
-									>{m.name}</span
-								>
-								<div class="flex items-center gap-1 text-sm tabular-nums">
-									{#if partial && cur}
-										{#each partial.columns as col, ci (col)}
-											{@const v = cur[ci]}
-											<span class="flex w-14 items-center justify-end gap-0.5">
-												{#if v != null}
-													{#if ci > 0 && cur[ci - 1] == null}
-														<button
-															type="button"
-															class="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ios-blue)] active:bg-[var(--ios-fill)]"
-															aria-label={`Move ${m.name} ${col} price left`}
-															onclick={() => move(m.id, partial.prices, ci, ci - 1)}>‹</button
-														>
-													{/if}
-													<span class="text-[var(--ios-label)]">{formatBaht(v)}</span>
-													{#if ci < partial.columns.length - 1 && cur[ci + 1] == null}
-														<button
-															type="button"
-															class="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ios-blue)] active:bg-[var(--ios-fill)]"
-															aria-label={`Move ${m.name} ${col} price right`}
-															onclick={() => move(m.id, partial.prices, ci, ci + 1)}>›</button
-														>
-													{/if}
-												{:else if partial.single != null && cur.every((x) => x == null)}
+									{#if owner}<span class="w-6"></span>{/if}
+									<span class="flex-1"></span>
+									<div class="flex items-center gap-1">
+										{#each cols as c (c)}
+											<span class="w-14 text-right">{columnLabel(c)}</span>
+										{/each}
+									</div>
+									<span class="w-11"></span>
+								</div>
+							{/if}
+							<ul
+								class="divide-y divide-[var(--ios-separator)]"
+								use:dndzone={{
+									items: g.items,
+									flipDurationMs: reduced() ? 0 : 150,
+									dropTargetStyle: {},
+									dropFromOthersDisabled: true,
+									dragDisabled: committing || !owner
+								}}
+								onconsider={(e) => handleSort(gi, e)}
+								onfinalize={(e) => {
+									handleSort(gi, e);
+									commitOrder(gi);
+								}}
+							>
+								{#each g.items as m (m.id)}
+									{@const hidden = excluded.has(m.id)}
+									{@const partial = partialById.get(m.id)}
+									{@const info = rowById.get(m.id)}
+									{@const cur = partial ? (overrides[m.id] ?? partial.prices) : null}
+									<li class="flex items-center gap-2 px-3 py-0.5" class:opacity-50={hidden}>
+										{#if owner}
+											<Icon
+												name="drag_indicator"
+												size={20}
+												class="w-6 shrink-0 cursor-grab text-[var(--ios-label-secondary)]"
+											/>
+										{/if}
+										<span class="min-w-0 flex-1 text-[var(--ios-label)]" class:line-through={hidden}
+											>{m.name}</span
+										>
+										<div class="flex items-center gap-1 text-sm tabular-nums">
+											{#if partial && cur}
+												{#each partial.columns as col, ci (col)}
+													{@const v = cur[ci]}
+													<span class="flex w-14 items-center justify-end">
+														{#if v != null}
+															{#if ci > 0 && cur[ci - 1] == null}
+																<button
+																	type="button"
+																	class="flex h-11 w-6 items-center justify-center rounded-md text-[var(--ios-blue)] active:bg-[var(--ios-fill)]"
+																	aria-label={`Move ${m.name} ${col} price left`}
+																	onclick={() => move(m.id, partial.prices, ci, ci - 1)}
+																	><Icon name="chevron_left" size={18} /></button
+																>
+															{/if}
+															<span class="text-[var(--ios-label)]">{formatBaht(v)}</span>
+															{#if ci < partial.columns.length - 1 && cur[ci + 1] == null}
+																<button
+																	type="button"
+																	class="flex h-11 w-6 items-center justify-center rounded-md text-[var(--ios-blue)] active:bg-[var(--ios-fill)]"
+																	aria-label={`Move ${m.name} ${col} price right`}
+																	onclick={() => move(m.id, partial.prices, ci, ci + 1)}
+																	><Icon name="chevron_right" size={18} /></button
+																>
+															{/if}
+														{:else if partial.single != null && cur.every((x) => x == null)}
+															<button
+																type="button"
+																class="min-h-11 rounded px-1 text-xs text-[var(--ios-label-secondary)] underline decoration-dotted active:bg-[var(--ios-fill)]"
+																aria-label={`Place ${m.name} price in ${col}`}
+																onclick={() => place(partial, ci, partial.single ?? 0)}
+																>{formatBaht(partial.single)}</button
+															>
+														{:else}
+															<span class="text-[var(--ios-label-tertiary)]">·</span>
+														{/if}
+													</span>
+												{/each}
+												{#if m.id in overrides}
 													<button
 														type="button"
-														class="rounded px-1 text-xs text-[var(--ios-label-tertiary)] underline decoration-dotted active:bg-[var(--ios-fill)]"
-														aria-label={`Place ${m.name} price in ${col}`}
-														onclick={() => place(partial, ci, partial.single ?? 0)}
-														>{formatBaht(partial.single)}</button
+														class="min-h-11 px-1 text-xs font-medium text-[var(--ios-blue)]"
+														onclick={() => clearRow(m.id)}>Reset</button
+													>
+												{/if}
+											{:else if info}
+												{#if info.columns.length === 0}
+													<span class="w-14 text-right text-[var(--ios-label-secondary)]"
+														>{info.row.single == null ? '' : formatBaht(info.row.single)}</span
 													>
 												{:else}
-													<span class="text-[var(--ios-label-tertiary)]">·</span>
+													{#each info.columns, ci (ci)}
+														<span class="w-14 text-right text-[var(--ios-label-secondary)]"
+															>{info.row.prices[ci] == null
+																? '·'
+																: formatBaht(info.row.prices[ci]!)}</span
+														>
+													{/each}
 												{/if}
-											</span>
-										{/each}
-										{#if m.id in overrides}
-											<button
-												type="button"
-												class="text-xs text-[var(--ios-blue)]"
-												onclick={() => clearRow(m.id)}>Reset</button
-											>
-										{/if}
-									{:else if info}
-										{#if info.columns.length === 0}
-											<span class="w-14 text-right text-[var(--ios-label-secondary)]"
-												>{info.row.single == null ? '' : formatBaht(info.row.single)}</span
-											>
-										{:else}
-											{#each info.columns as _c, ci (ci)}
-												<span class="w-14 text-right text-[var(--ios-label-secondary)]"
-													>{info.row.prices[ci] == null
-														? '·'
-														: formatBaht(info.row.prices[ci]!)}</span
-												>
-											{/each}
-										{/if}
-									{/if}
-								</div>
-								<button
-									type="button"
-									class="flex h-8 w-8 items-center justify-center rounded-full active:bg-[var(--ios-fill)]"
-									aria-label={hidden ? `Show ${m.name} in PDF` : `Hide ${m.name} from PDF`}
-									aria-pressed={hidden}
-									onclick={() => toggleExcluded(m.id)}>{hidden ? '🚫' : '👁'}</button
-								>
-							</li>
+											{/if}
+										</div>
+										<IconButton
+											icon={hidden ? 'visibility_off' : 'visibility'}
+											tone="label"
+											pressed={hidden}
+											label={hidden ? `Show ${m.name} in PDF` : `Hide ${m.name} from PDF`}
+											onclick={() => toggleExcluded(m.id)}
+										/>
+									</li>
+								{/each}
+							</ul>
 						{/each}
-					</ul>
-				{/each}
-			</Card>
-		</div>
+					</Card>
+				</section>
+			</div>
 
-		<div>
-			<p class="mb-2 px-1 text-sm font-medium text-[var(--ios-label-secondary)]">Preview</p>
-			<Card padded={false}>
-				<div class="relative">
-					{#if pdfEmpty}
-						<div
-							class="flex h-[70vh] items-center justify-center px-6 text-center text-sm text-[var(--ios-label-secondary)]"
-						>
-							All items are hidden from the PDF. Show at least one item to preview or download.
-						</div>
-					{:else if previewUrl}
-						<iframe title="Menu preview" src={previewUrl} class="h-[70vh] w-full rounded-xl"
-						></iframe>
-					{:else}
-						<div class="flex h-[70vh] items-center justify-center"><Spinner /></div>
-					{/if}
-					{#if generating && previewUrl}
-						<div class="absolute right-3 top-3"><Spinner /></div>
-					{/if}
-				</div>
-			</Card>
-		</div>
-
-		<div class="space-y-3">
-			<Button onclick={download} disabled={!blob || generating}>
-				{generating ? 'Generating…' : 'Download PDF'}
-			</Button>
-			<Button variant="tinted" onclick={downloadXlsx} disabled={exporting}>
-				{exporting ? 'Exporting…' : 'Download Excel'}
-			</Button>
+			<section aria-labelledby="preview-h" class="expanded:sticky expanded:top-16">
+				<h2 id="preview-h" class="mb-2 px-1 text-sm font-medium text-[var(--ios-label-secondary)]">
+					Preview
+				</h2>
+				<Card padded={false}>
+					<div class="relative">
+						{#if pdfEmpty}
+							<div
+								class="flex h-[70vh] items-center justify-center px-6 text-center text-sm text-[var(--ios-label-secondary)]"
+							>
+								All items are hidden from the PDF. Show at least one item to preview or download.
+							</div>
+						{:else if previewUrl}
+							<iframe title="Menu preview" src={previewUrl} class="h-[70vh] w-full rounded-xl"
+							></iframe>
+						{:else}
+							<div class="flex h-[70vh] items-center justify-center"><Spinner /></div>
+						{/if}
+						{#if generating && previewUrl}
+							<div
+								class="absolute top-3 right-3 rounded-full bg-[var(--ios-card)]/80 px-3 py-1 text-xs text-[var(--ios-label-secondary)]"
+								role="status"
+							>
+								Updating…
+							</div>
+						{/if}
+					</div>
+				</Card>
+			</section>
 		</div>
 	{/if}
 </div>
+
+{#if !loading && !err && hasItems}
+	<!-- Sticky above the tab bar (compact) / at the bottom edge (expanded). -->
+	<div
+		class="sticky bottom-[calc(var(--tab-h)+env(safe-area-inset-bottom))] z-20 border-t border-[var(--ios-separator)] bg-[var(--ios-nav-blur)] px-4 py-3 backdrop-blur-xl expanded:bottom-0"
+		style="-webkit-backdrop-filter: blur(20px)"
+	>
+		<div class="flex justify-end gap-2">
+			<Button variant="tinted" onclick={downloadXlsx} disabled={exporting}>
+				{exporting ? 'Exporting…' : 'Download Excel'}
+			</Button>
+			<Button onclick={download} disabled={!blob || generating}>
+				{generating ? 'Generating…' : 'Download PDF'}
+			</Button>
+		</div>
+	</div>
+{/if}

@@ -1,20 +1,38 @@
-/* iOS semantic color tokens (HIG system colors), light default + dark override.
-   Components reference these via var(--ios-*). 8pt spacing is enforced via
-   Tailwind's default scale (multiples of 4); use even steps (2,4,6,8...). */
+/* iOS-style semantic color tokens, light default + dark override.
+   Components reference these via var(--ios-*). Contrast ratios for every
+   text/UI pair were computed (WCAG 2.x), compositing rgba roles over the real
+   surface first — see docs/superpowers/specs/2026-12-03-redesign-layout-motion-design.md §3.1.
+
+   Text roles vs container roles:
+   - --ios-blue / --ios-red are TEXT roles (links, plain buttons, error text).
+     Never put white text on them: in dark mode they are light tints.
+   - --ios-primary / --ios-destructive are CONTAINER roles with white content. */
 :root {
-	--ios-blue: #007aff;
-	--ios-green: #34c759;
-	--ios-red: #ff3b30;
-	--ios-red-soft: rgba(255, 59, 48, 0.12);
 	--ios-bg: #ffffff;
 	--ios-grouped-bg: #f2f2f7;
 	--ios-card: #ffffff;
 	--ios-separator: rgba(60, 60, 67, 0.18);
 	--ios-label: #000000;
-	--ios-label-secondary: rgba(60, 60, 67, 0.6);
-	--ios-label-tertiary: rgba(60, 60, 67, 0.3);
+	--ios-label-secondary: #636366; /* 5.99 card · 5.37 grouped · 4.68 fill-over-grouped */
+	--ios-label-tertiary: rgba(60, 60, 67, 0.3); /* decoration only — never essential text */
 	--ios-fill: rgba(120, 120, 128, 0.12);
 	--ios-nav-blur: rgba(249, 249, 249, 0.8);
+
+	--ios-blue: #0058b8; /* text tint: 6.80 card · 6.09 grouped · 5.32 fill */
+	--ios-primary: #0058b8; /* container; white on it 6.80 */
+	--ios-on-primary: #ffffff;
+	--ios-red: #d70015; /* error/destructive text: 5.38 card */
+	--ios-destructive: #d70015; /* container; white on it 5.38 */
+	--ios-red-soft: #ffe5e3; /* red text on it 4.50 */
+	--ios-green: #248a3d; /* toggle on-track; UI 4.40 vs card */
+	--ios-success-text: #1f7a35; /* 4.79 on success-soft */
+	--ios-success-soft: #e1f7e6;
+	--ios-control-border: #76767b; /* UI 4.52 card · 4.05 grouped */
+	--ios-favourite: #a05a00; /* 5.31 card */
+	--ios-scrim: rgba(0, 0, 0, 0.4);
+	--ios-segment-selected: #ffffff; /* selected segment pill */
+	/* text on a fill that sits on a card (unselected segments, tinted buttons) */
+	--ios-on-fill-secondary: var(--ios-label-secondary);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -24,10 +42,22 @@
 		--ios-card: #1c1c1e;
 		--ios-separator: rgba(84, 84, 88, 0.65);
 		--ios-label: #ffffff;
-		--ios-label-secondary: rgba(235, 235, 245, 0.6);
+		--ios-label-secondary: rgba(235, 235, 245, 0.6); /* 5.94 card · 6.36 bg */
 		--ios-label-tertiary: rgba(235, 235, 245, 0.3);
 		--ios-fill: rgba(120, 120, 128, 0.24);
 		--ios-nav-blur: rgba(30, 30, 30, 0.8);
+
+		--ios-blue: #409cff; /* 6.01 card · 7.42 bg · 4.51 fill-over-card */
+		--ios-red: #ff6961; /* 6.03 card */
+		--ios-red-soft: #492222; /* red text on it 4.85 */
+		--ios-green: #30d158; /* 8.42 card */
+		--ios-success-text: #30d158;
+		--ios-success-soft: #1f3727; /* text on it 6.36 */
+		--ios-control-border: #8e8e93; /* 5.22 card · 6.44 bg */
+		--ios-favourite: #ffd60a; /* 12.05 card */
+		--ios-segment-selected: #636366; /* white label on it 5.99 */
+		/* secondary on fill-over-card is 4.45 (fails) → use the primary label */
+		--ios-on-fill-secondary: var(--ios-label);
 	}
 }
 
@@ -39,7 +69,34 @@
 	-webkit-font-smoothing: antialiased;
 }
 
-/* iOS spring-ish easing for micro-interactions (200–300ms). */
+/* CSS-only hover/pressed color changes. JS motion lives in $lib/motion. */
 :root {
 	--ios-ease: cubic-bezier(0.32, 0.72, 0, 1);
+	/* sticky bar heights, so focused elements are never hidden under them */
+	--nav-h: 3.5rem;
+	--tab-h: 3.5rem;
+}
+
+html {
+	scroll-padding-top: calc(var(--nav-h) + 0.5rem);
+	scroll-padding-bottom: calc(var(--tab-h) + env(safe-area-inset-bottom) + 0.5rem);
+}
+
+:focus-visible {
+	outline: 2px solid var(--ios-blue);
+	outline-offset: 2px;
+}
+
+/* Tailwind/CSS transitions honour reduced motion here. Svelte transitions and
+   anime.js run in JS and check prefersReducedMotion themselves. */
+@media (prefers-reduced-motion: reduce) {
+	/* .motion-essential (e.g. a loading spinner) keeps animating: a frozen
+	   spinner reads as a hang, which is worse than the motion. */
+	*:not(.motion-essential),
+	*::before,
+	*::after {
+		transition-duration: 0.01ms !important;
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+	}
 }
